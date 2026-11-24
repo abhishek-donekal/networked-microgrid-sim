@@ -1,7 +1,7 @@
 """Baseline scenario: a 12 s run that exercises the main operating modes.
 
   t = 2 s   load step in Microgrid 02 (+25 kW)
-  t = 4 s   cloud passes over the PV in Microgrid 01 (30 kW -> 5 kW over 1 s)
+  t = 4 s   cloud passes over the PV in Microgrid 01 (1000 -> 170 W/m^2 over 1 s)
   t = 6 s   utility grid lost: both IBRs switch from grid-following to grid-forming
   t = 8 s   DC tie-line opens: Microgrid 01 is separated from 02 and 03
   t = 10 s  grid restored and tie-line reclosed
@@ -23,8 +23,8 @@ OUT.mkdir(exist_ok=True)
 # ---- parameters: start from the defaults and override what the scenario needs
 p = default_params()
 p["MG2"]["load"] = [(0, 35 * kW), (2, 60 * kW)]
-p["MG1"]["SolarPV"]["p_avail"] = Profile(
-    [(0, 30 * kW), (4, 30 * kW), (5, 5 * kW)], kind="linear")
+p["MG1"]["SolarPV"]["irradiance"] = Profile(          # W/m^2; the MPPT has to follow it
+    [(0, 1000.0), (4, 1000.0), (5, 170.0)], kind="linear")
 
 sim = build_system(p, dt=1e-4, record_every=20)
 sim.initialize()        # settle to steady state so t = 0 starts clean
@@ -44,7 +44,8 @@ META = dict(
     events=EVENTS,
     title="Microgrid Simulation Playback",
     subtitle="Baseline scenario: three DC microgrids, two interlinking converters, 12 s run.",
-    note="Averaged converter models; AC side is active power and frequency only. "
+    note="Each source runs behind an averaged DC/DC converter with its own control loops "
+         "(MPPT, droop + voltage PI, inner current PI). AC side is active power and frequency only. "
          "All ratings and control gains are placeholder values, not testbed data.",
 )
 write_dashboard(res, OUT / "dashboard.html", **META)
@@ -63,6 +64,8 @@ res.plot(
         ("MG2 sources (kW)", ["p.MG2.SuperCap", "p.MG2.Battery", "p.MG2.FuelCell",
                               "p.MG2.EV"]),
         ("MG3 sources (kW)", ["p.MG3.Battery", "p.MG3.FuelCell", "p.MG3.EV"]),
+        ("Solar MPPT (V)", ["vin.MG1.SolarPV", "vref.MG1.SolarPV"]),
+        ("MG1 duty cycles", ["d.MG1.*"]),
     ],
     path=OUT / "baseline.png",
     title="Baseline scenario",

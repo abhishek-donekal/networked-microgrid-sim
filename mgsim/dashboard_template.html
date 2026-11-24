@@ -383,9 +383,9 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
 
   /* ------------------------------------------------------------------ charts */
   const TYPE_COLOR = { Battery: "--s1", FuelCell: "--s2", EV: "--s3", SolarPV: "--s4", Wind: "--s5", SuperCap: "--s7" };
-  const mgSeries = (mg) => Object.keys(DEV).filter((n) => n.startsWith(mg + ".") && S["p." + n])
+  const mgSeries = (mg, pre) => Object.keys(DEV).filter((n) => n.startsWith(mg + ".") && S[(pre || "p.") + n])
     .sort((a, b) => Object.keys(TYPE_COLOR).indexOf(a.split(".")[1]) - Object.keys(TYPE_COLOR).indexOf(b.split(".")[1]))
-    .map((n) => ({ key: "p." + n, label: NAMES[n.split(".")[1]], color: TYPE_COLOR[n.split(".")[1]] }));
+    .map((n) => ({ key: (pre || "p.") + n, label: NAMES[n.split(".")[1]], color: TYPE_COLOR[n.split(".")[1]] }));
   const CHARTS = [
     { title: "DC bus voltage (V)", digits: 0, series: [
       { key: "v.DC1", label: "DC bus 1", color: "--s1" }, { key: "v.DCC", label: "Common DC bus", color: "--s2" },
@@ -397,8 +397,19 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
     { title: "Converter and grid power (kW)", digits: 1, series: [
       { key: "p.IBR01", label: "IBR 01, AC→DC", color: "--s1" }, { key: "p.IBR02", label: "IBR 02, AC→DC", color: "--s2" },
       { key: "p.grid", label: "Grid import", color: "--s3" }] },
-    { title: "Source power into the bus (kW)", digits: 1, tabs: ["MG1", "MG2", "MG3"], series: mgSeries("MG1") },
-  ];
+    { title: "Source power into the bus (kW)", digits: 1, tabs: ["MG1", "MG2", "MG3"],
+      seriesFor: (mg) => mgSeries(mg), series: mgSeries("MG1") },
+    { title: "Solar MPPT: PV voltage and its reference (V)", digits: 1, need: "vref.MG1.SolarPV", series: [
+      { key: "vin.MG1.SolarPV", label: "PV array voltage", color: "--s4" },
+      { key: "vref.MG1.SolarPV", label: "MPPT reference", color: "--s1" }] },
+    { title: "Renewables: delivered vs available (kW)", digits: 1, need: "avail.MG1.Wind", series: [
+      { key: "p.MG1.SolarPV", label: "Solar delivered", color: "--s4" },
+      { key: "avail.MG1.SolarPV", label: "Solar available", color: "--s2" },
+      { key: "p.MG1.Wind", label: "Wind delivered", color: "--s5" },
+      { key: "avail.MG1.Wind", label: "Wind available", color: "--s7" }] },
+    { title: "Converter duty cycle", digits: 3, minSpan: 0.02, tabs: ["MG1", "MG2", "MG3"], need: "d.MG1.Battery",
+      seriesFor: (mg) => mgSeries(mg, "d."), series: mgSeries("MG1", "d.") },
+  ].filter((c) => !c.need || S[c.need]);
   const cursors = [];
   function niceStep(span, n) {
     const raw = span / n, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
@@ -415,7 +426,7 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
         b.type = "button"; b.setAttribute("aria-pressed", n === 0);
         b.onclick = () => {
           tabs.querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", x === b));
-          def.series = mgSeries(mg); draw(); cur(idx);
+          def.series = def.seriesFor(mg); draw(); cur(idx);
         };
       });
     }
@@ -484,7 +495,10 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
   /* ------------------------------------------------------------------ table */
   const tbl = $("table"), tcells = {};
   const unitOf = (k) => k.startsWith("v.") ? "V" : k.startsWith("i.") ? "A" : k.startsWith("f.") ? "Hz"
-    : k.startsWith("soc.") ? "fraction" : k.startsWith("h2_kg.") ? "kg" : /^(p|avail|unserved)\./.test(k) ? "kW" : "0 / 1";
+    : k.startsWith("soc.") ? "fraction" : k.startsWith("h2_kg.") ? "kg" : /^(p|avail|unserved)\./.test(k) ? "kW"
+    : k.startsWith("d.") ? "duty cycle" : k.startsWith("iL.") ? "A" : /^(vin|vref)\./.test(k) ? "V"
+    : k.startsWith("irr.") ? "W/m²" : k.startsWith("wind.") ? "m/s" : k.startsWith("rpm.") ? "rpm"
+    : k.startsWith("pitch.") ? "deg" : "0 / 1";
   const hr = html("tr", "", tbl); ["Signal", "Value", "Unit"].forEach((h) => html("th", "", hr, h));
   keys.slice().sort().forEach((k) => {
     const r = html("tr", "", tbl); html("td", "", r, k); tcells[k] = html("td", "n", r); html("td", "", r, unitOf(k));

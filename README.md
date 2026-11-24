@@ -31,6 +31,31 @@ To recreate the environment: `python -m venv .venv` then
 | `mgsim/core.py` | DC network solver, simulator loop, results, plotting |
 | `examples/run_baseline.py` | Example scenario to copy for new experiments |
 
+## Converter control (mgsim/converters.py)
+
+Each DC source sits behind an averaged half-bridge DC/DC converter. An
+inner PI loop regulates the inductor current by setting the duty cycle
+(bandwidth 100-250 Hz). What sets that current reference is specific to each
+source:
+
+| Source | Outer control | Source model |
+|---|---|---|
+| Solar PV | MPPT (perturb & observe or incremental conductance, 50 Hz, 2 V steps) -> PV-voltage PI; power-limiting mode for curtailment or bus over-voltage | Datasheet I-V curve vs irradiance and temperature, input capacitor |
+| Battery | V-I droop -> DC-bus voltage PI, with power and SOC limits | OCV(SOC) curve, R0 + R1‖C1, coulomb counting |
+| Supercapacitor | High-pass-filtered droop + slow charge restoration | Capacitor bank + ESR |
+| Fuel cell | Slow droop -> stack-current slew limit (fuel and air delivery) | Polarisation curve, Faraday H2 use |
+| Wind | Optimal-torque MPPT below rated; torque cap + pitch PI above rated | Cp(λ, β) aerodynamics, rotor inertia, PMSG + rectifier |
+| EV | CC-CV charging, or V2G droop | Same battery model as above |
+
+Switching ripple is not modelled (the duty cycle is continuous). Variability
+is: `cloud_variability` on the PV and `turbulence` on the wind (on by
+default) are reproducible coloured noise. To use the old first-order
+sources, set `p["converter_models"] = "ideal"`.
+
+Extra recorded signals: `d.<dev>` duty cycle, `iL.<dev>` inductor current,
+`vin.<dev>` source-side voltage, `vref.<pv>` MPPT reference, `irr.<pv>`
+irradiance, `wind.<wt>`, `rpm.<wt>`, `pitch.<wt>`.
+
 ## Writing an experiment
 
     from mgsim import build_system, default_params, kW

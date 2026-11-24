@@ -6,7 +6,6 @@ curtail) or operate breakers. Write your own experiments in the same shape.
 """
 from __future__ import annotations
 
-from .devices import DroopSource
 
 
 class VoltageRestoration:
@@ -26,8 +25,7 @@ class VoltageRestoration:
     def __call__(self, sim):
         if self.sources is None:
             self.sources = [d for d in sim.dev.values()
-                            if d.node == self.node and isinstance(d, DroopSource)
-                            and not d.hp_tau]
+                            if d.node == self.node and getattr(d, "restore_voltage", False)]
         self.dv += self.ki * (self.v_nom - sim.v(self.node)) * self.period
         self.dv = min(max(self.dv, -self.limit), self.limit)
         for d in self.sources:

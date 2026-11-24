@@ -17,7 +17,10 @@ from __future__ import annotations
 import copy
 
 from .ac import ACLoad, ACSide, IBR
-from .core import DCNetwork, Simulator
+from .converters import (BatteryConverter, Cloudy, EVCharger, FuelCellConverter,
+                         PVAvail, PVBoost, SuperCapConverter, Turbulent, WindAvail,
+                         WindConverter)
+from .core import DCNetwork, Simulator, as_profile
 from .devices import EV, Battery, FuelCell, Load, Renewable, SuperCap
 
 kW = 1e3
@@ -28,6 +31,9 @@ DEFAULTS = {
     "f": 60.0,                # Hz
     "bus_C": 10e-3,           # F, lumped capacitance of each DC bus
     "solver": "trapezoidal",  # "trapezoidal" (EMT-style) or "euler" (long runs)
+    "converter_models": "detailed",   # "detailed": each source behind a DC/DC converter
+                                      # with its control loops (mgsim/converters.py);
+                                      # "ideal": first-order sources (mgsim/devices.py)
     "lines": {                # R in ohm, L in henry (cable inductance)
         "feeder_MG1": {"R": 0.02, "L": 60e-6},
         "feeder_MG2": {"R": 0.02, "L": 60e-6},
@@ -47,8 +53,8 @@ DEFAULTS = {
         "Battery": {"p_max": 50 * kW, "energy_wh": 100 * kWh, "soc": 0.6},
         "FuelCell": {"p_max": 30 * kW},
         "EV": {"p_max": 11 * kW, "energy_wh": 60 * kWh, "soc": 0.4},
-        "SolarPV": {"p_avail": 30 * kW},
-        "Wind": {"p_avail": 15 * kW},
+        "SolarPV": {"p_stc": 30 * kW, "irradiance": 1000.0},           # W/m^2
+        "Wind": {"p_rated": 15 * kW, "wind_speed": 11.0, "turbulence": 0.10},  # m/s
     },
     "MG2": {
         "load": 35 * kW,
@@ -65,8 +71,25 @@ DEFAULTS = {
     },
 }
 
-_KINDS = {"Battery": Battery, "FuelCell": FuelCell, "EV": EV,
-          "SuperCap": SuperCap, "SolarPV": Renewable, "Wind": Renewable}
+DETAILED = {"Battery": BatteryConverter, "FuelCell": FuelCellConverter, "EV": EVCharger,
+            "SuperCap": SuperCapConverter, "SolarPV": PVBoost, "Wind": WindConverter}
+IDEAL = {"Battery": Battery, "FuelCell": FuelCell, "EV": EV,
+         "SuperCap": SuperCap, "SolarPV": Renewable, "Wind": Renewable}
+
+
+def _ideal_kwargs(kind, cfg):
+    """Translate detailed-model settings for the ideal renewable models."""
+    if kind == "SolarPV" and "p_avail" not in cfg:
+        G = as_profile(cfg.get("irradiance", 1000.0))
+        if cfg.get("cloud_variability", 0) > 0:
+            G = Cloudy(G, cfg["cloud_variability"], seed=cfg.get("seed", 1))
+        return {"p_avail": PVAvail(G, cfg["p_stc"])}
+    if kind == "Wind" and "p_avail" not in cfg:
+        w = as_profile(cfg.get("wind_speed", 12.0))
+        if cfg.get("turbulence", 0) > 0:
+            w = Turbulent(w, cfg["turbulence"], seed=cfg.get("seed", 2))
+        return {"p_avail": WindAvail(w, cfg["p_rated"], cfg.get("v_rated", 12.0))}
+    return cfg
 
 
 def default_params():
@@ -109,10 +132,13 @@ def build_system(params=None, dt=1e-4, record_every=10):
 
     sim = Simulator(dc, ac, dt=dt, record_every=record_every)
     sim.add(Load("DCLoad.common", "DCC", p["dc_common_load"], v_nom=v))
+    ideal = p.get("converter_models", "detailed") == "ideal"
+    kinds = IDEAL if ideal else DETAILED
     for mg in ("MG1", "MG2", "MG3"):
         cfg = p[mg]
         sim.add(Load(f"{mg}.Load", mg, cfg["load"], v_nom=v))
-        for kind, cls in _KINDS.items():
+        for kind, cls in kinds.items():
             if kind in cfg:
-                sim.add(cls(f"{mg}.{kind}", mg, v_nom=v, **cfg[kind]))
+                kw = _ideal_kwargs(kind, cfg[kind]) if ideal else cfg[kind]
+                sim.add(cls(f"{mg}.{kind}", mg, v_nom=v, **kw))
     return sim

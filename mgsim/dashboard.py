@@ -23,8 +23,10 @@ TAIL = "\n</html>\n"
 def _convert(key, arr):
     if key.startswith(("p.", "avail.", "unserved.")):
         return np.round(arr / 1e3, 2)                 # W -> kW
-    if key.startswith("soc."):
+    if key.startswith(("soc.", "d.")):
         return np.round(arr, 4)
+    if key.startswith(("iL.", "wind.", "pitch.")):
+        return np.round(arr, 2)
     if key.startswith("f."):
         return np.round(arr, 3)
     if key.startswith("h2_kg."):

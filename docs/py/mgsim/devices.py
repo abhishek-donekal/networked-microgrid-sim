@@ -53,6 +53,11 @@ class DroopSource(Device):
         self.p_bias = 0.0
         self._lp = 0.0
 
+    @property
+    def restore_voltage(self):
+        """Take part in secondary voltage restoration (not transient-only sources)."""
+        return not self.hp_tau
+
     def limits(self):
         """(p_min, p_max) available right now. Storage overrides this."""
         return self.p_min, self.p_max
