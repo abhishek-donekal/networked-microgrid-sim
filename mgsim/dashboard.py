@@ -21,7 +21,7 @@ TAIL = "\n</html>\n"
 
 
 def _convert(key, arr):
-    if key.startswith(("p.", "avail.", "unserved.")):
+    if key.startswith(("p.", "avail.", "unserved.", "shed.")):
         return np.round(arr / 1e3, 2)                 # W -> kW
     if key.startswith(("soc.", "d.")):
         return np.round(arr, 4)
@@ -35,7 +35,7 @@ def _convert(key, arr):
 
 
 def write_dashboard(res, path, events=(), title="Microgrid Simulation Playback",
-                    subtitle="", note="", v_nom=750.0, f0=60.0, max_frames=800,
+                    subtitle="", note="", v_nom=750.0, v_ac=480.0, f0=60.0, max_frames=800,
                     autoplay=True, standalone=True):
     """Export `res` (a Results object) as an interactive playback page.
 
@@ -50,7 +50,7 @@ def write_dashboard(res, path, events=(), title="Microgrid Simulation Playback",
         "s": {k: _convert(k, v[::step]).tolist() for k, v in res.signals.items()},
         "events": [{"t": float(t), "label": label} for t, label in sorted(events)],
         "meta": {"title": title, "subtitle": subtitle, "note": note,
-                 "v_nom": v_nom, "f0": f0, "autoplay": autoplay},
+                 "v_nom": v_nom, "v_ac": v_ac, "f0": f0, "autoplay": autoplay},
     }
     page = _TEMPLATE.read_text(encoding="utf-8").replace(
         "/*__DATA__*/null", json.dumps(data, separators=(",", ":")))

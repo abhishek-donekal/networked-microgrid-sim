@@ -12,9 +12,13 @@ class VoltageRestoration:
     """Secondary control: slow integral action that shifts the droop curves of
     one microgrid's sources so its local bus returns to nominal voltage.
     Power sharing between the sources is unchanged (all get the same shift).
+
+    The shift is limited to +-limit (pu), and integration stops while every
+    source is at its power limit (anti-windup): otherwise the wound-up shift
+    would overshoot the bus past its upper band when the load drops again.
     """
 
-    def __init__(self, node, v_nom=750.0, ki=5.0, period=0.01, limit=0.08,
+    def __init__(self, node, v_nom=750.0, ki=10.0, period=0.01, limit=0.05,
                  sources=None):
         self.node, self.v_nom = node, v_nom
         self.ki, self.period = ki, period
@@ -22,11 +26,20 @@ class VoltageRestoration:
         self.sources = sources
         self.dv = 0.0
 
+    @staticmethod
+    def _at_max(d):
+        hi = d.limits()[1] if hasattr(d, "limits") else getattr(d, "p_max", float("inf"))
+        return d.p >= 0.97 * hi
+
     def __call__(self, sim):
         if self.sources is None:
             self.sources = [d for d in sim.dev.values()
                             if d.node == self.node and getattr(d, "restore_voltage", False)]
-        self.dv += self.ki * (self.v_nom - sim.v(self.node)) * self.period
+        err = self.v_nom - sim.v(self.node)
+        live = [d for d in self.sources if d.connected]
+        if err > 0 and live and all(self._at_max(d) for d in live):
+            err = 0.0                                   # anti-windup
+        self.dv += self.ki * err * self.period
         self.dv = min(max(self.dv, -self.limit), self.limit)
         for d in self.sources:
             d.dv_sec = self.dv

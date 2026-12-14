@@ -56,6 +56,40 @@ Extra recorded signals: `d.<dev>` duty cycle, `iL.<dev>` inductor current,
 `vin.<dev>` source-side voltage, `vref.<pv>` MPPT reference, `irr.<pv>`
 irradiance, `wind.<wt>`, `rpm.<wt>`, `pitch.<wt>`.
 
+## Voltage band, ratings and currents
+
+- Ratings: DC buses 750 V, AC buses 480 V line-to-line at 60 Hz. Both are
+  held within ±5 % (`p["v_band"] = 0.05`). DC band: 712.5-787.5 V.
+- Secondary control (`p["voltage_restoration"] = True`, the default) pulls
+  each microgrid bus back to 750 V after droop. It has anti-windup: it stops
+  integrating once every source in that microgrid is at its limit.
+- DC bus signalling handles demand above supply, without any communication:
+  - Between 0.97 and 0.96 pu, EVs fold their charging back to zero.
+  - Between 0.96 and 0.95 pu, EVs with more than 30 % charge discharge.
+  - Between 0.955 and 0.95 pu, the non-critical share of each DC load is
+    shed (`p["load_flex"]`, for example 50 % of the common DC load).
+- AC voltage:
+  - Grid-tied, it is 480 V.
+  - Islanded, the grid-forming IBRs set it, limited by their DC bus
+    (0.98·Vdc/√2).
+  - A dead island is at 0 V.
+- `Results.band_report()` reports each bus's min and max voltage and how long
+  it spent outside the band.
+
+Recorded signals:
+
+| Signal | Meaning | Unit |
+|---|---|---|
+| `i.<device>` | Current of each DC device | A |
+| `i.<line>` | Current in each DC and AC feeder | A |
+| `i.grid` | Grid current | A |
+| `vac.<ac bus>` | AC bus voltage | V |
+| `iac.<ibr>` | IBR AC-side current | A |
+| `idc.<ibr>` | IBR DC-side current | A |
+| `shed.<load>` | Load shed | W |
+
+AC currents are I = P/(√3·V) at unity power factor.
+
 ## Writing an experiment
 
     from mgsim import build_system, default_params, kW
@@ -99,8 +133,9 @@ is positive AC to DC; `p.grid` is positive when importing.
 - DC side: bus capacitances and R-L lines solved by the trapezoidal-rule
   companion-model (nodal) method, the standard EMT formulation; set
   `p["solver"] = "euler"` for heavily damped long runs with large steps.
-- AC side: active power and frequency only. No AC voltage magnitude, reactive
-  power, line impedance or synchronisation transients. Reconnection to the
+- AC side: active power, frequency and a bus voltage magnitude. The voltage
+  is set by the grid or by the grid-forming IBRs' DC-bus limit. There is no
+  reactive power, line impedance or synchronisation transient. Reconnection to the
   grid is instantaneous.
 - Grid-forming IBRs sharing an island split load by their droop gains
   instantly; only the frequency is filtered.

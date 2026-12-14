@@ -101,6 +101,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .plot text { fill: var(--muted); font-size: 11px; font-family: var(--sans); font-variant-numeric: tabular-nums; }
 .plot .g { stroke: var(--grid); stroke-width: 1; } .plot .ax { stroke: var(--axis); stroke-width: 1; }
 .plot .ev { stroke: var(--axis); stroke-width: 1; stroke-dasharray: 3 3; }
+.plot .band { stroke: var(--crit); stroke-width: 1; stroke-dasharray: 6 4; opacity: .55; }
 .plot .ln { fill: none; stroke-width: 2; stroke-linejoin: round; }
 .plot .cur { stroke: var(--ink); stroke-width: 1; }
 .plot .dot { stroke: var(--card); stroke-width: 2; }
@@ -145,7 +146,8 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
       <span><i class="sq"></i>Breaker closed</span>
       <span><i class="sq open"></i>Breaker open</span>
       <span>Moving dashes show the direction of power flow; faster means more power.</span>
-      <span>Device values: + is power into the bus, − is power drawn from it.</span>
+      <span>Device values: + is power into the bus, − is power drawn from it. Currents in A under each value.</span>
+      <span>DC buses show voltage; AC buses show line-to-line voltage (480 V nominal) and frequency.</span>
     </div>
   </section>
 
@@ -164,7 +166,7 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
 (function () {
   "use strict";
   const T = DATA.t, S = DATA.s, N = T.length, T0 = T[0], TEND = T[N - 1];
-  const VN = DATA.meta.v_nom, F0 = DATA.meta.f0;
+  const VN = DATA.meta.v_nom, F0 = DATA.meta.f0, AN = DATA.meta.v_ac || 480;
   const g = (k, i) => (S[k] ? S[k][i] : 0);
   const $ = (id) => document.getElementById(id);
   const NS = "http://www.w3.org/2000/svg";
@@ -182,6 +184,7 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
     if (parent) parent.appendChild(e);
     return e;
   };
+  const amp = (x) => Math.abs(x).toFixed(Math.abs(x) < 10 ? 1 : 0) + " A";
   const kw = (x, signed) => (signed && x > 0.05 ? "+" : "") + (Math.abs(x) < 0.05 ? "0.0" : x.toFixed(1)).replace("-", "−") + " kW";
   const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -206,12 +209,18 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
       if (kind === "ac") {
         const live = g("energized." + key, i) > 0.5;
         ln.setAttribute("class", "bus ac" + (live ? "" : " dead"));
-        tx.textContent = label + " · " + (live ? g("f." + key, i).toFixed(3) + " Hz" : "de-energised");
+        const va = S["vac." + key] ? g("vac." + key, i).toFixed(0) + " V · " : "";
+        tx.textContent = label + " · " + (live ? va + g("f." + key, i).toFixed(3) + " Hz" : "de-energised");
       } else {
         const v = g("v." + key, i);
         tx.textContent = (label ? label + " · " : "") + v.toFixed(0) + " V (" + (v / VN).toFixed(2) + " pu)";
       }
     });
+  }
+  function amps(key, x, y, anchor) {
+    if (!S[key]) return;
+    const tx = svg("text", { class: "dim amp", x, y, "text-anchor": anchor || "start", "font-size": 10 }, D);
+    updaters.push((i) => { tx.textContent = amp(g(key, i)); });
   }
   function breaker(name, x, y) {
     const r = svg("rect", { class: "brk", x: x - 6, y: y - 6, width: 12, height: 12 }, D);
@@ -225,10 +234,15 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
   }
   function loadBox(name, x, y, w, label, path) {
     wire(path, (i) => -g("p." + name, i));
-    svg("rect", { class: "box", x, y, width: w, height: 50, rx: 3 }, D);
-    svg("text", { class: "dim", x: x + w / 2, y: y + 19, "text-anchor": "middle" }, D, label);
-    const v = svg("text", { class: "val", x: x + w / 2, y: y + 38, "text-anchor": "middle" }, D);
-    updaters.push((i) => { v.textContent = kw(-g("p." + name, i)); });
+    svg("rect", { class: "box", x, y, width: w, height: 58, rx: 3 }, D);
+    svg("text", { class: "dim", x: x + w / 2, y: y + 17, "text-anchor": "middle" }, D, label);
+    const v = svg("text", { class: "val", x: x + w / 2, y: y + 34, "text-anchor": "middle" }, D);
+    const a = svg("text", { class: "dim", x: x + w / 2, y: y + 50, "text-anchor": "middle", "font-size": 10 }, D);
+    updaters.push((i) => {
+      v.textContent = kw(-g("p." + name, i));
+      const shed = g("shed." + name, i);
+      a.textContent = amp(g("i." + name, i)) + (shed > 0.05 ? " · " + shed.toFixed(1) + " kW shed" : "");
+    });
   }
   const NAMES = { Battery: "Battery", FuelCell: "Fuel cell", EV: "EV", SolarPV: "Solar PV", Wind: "Wind", SuperCap: "SuperCap" };
   function device(name, cx) {
@@ -236,15 +250,17 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
     wire(`M${cx},${y} L${cx},500`, (i) => g("p." + name, i));
     svg("rect", { class: "box", x, y, width: 70, height: 80, rx: 3 }, D);
     svg("text", { x: cx, y: y + 18, "text-anchor": "middle" }, D, NAMES[kind]);
-    const v = svg("text", { class: "val", x: cx, y: y + 38, "text-anchor": "middle" }, D);
-    const extra = svg("text", { class: "dim", x: cx, y: y + 71, "text-anchor": "middle", "font-size": 10 }, D);
+    const v = svg("text", { class: "val", x: cx, y: y + 36, "text-anchor": "middle" }, D);
+    const cu = svg("text", { class: "dim", x: cx, y: y + 50, "text-anchor": "middle", "font-size": 10 }, D);
+    const extra = svg("text", { class: "dim", x: cx, y: y + 74, "text-anchor": "middle", "font-size": 10 }, D);
     let bar = null;
     if (S["soc." + name]) {
-      svg("rect", { class: "socbg", x: cx - 27, y: y + 48, width: 54, height: 6, rx: 3 }, D);
-      bar = svg("rect", { class: "socfg", x: cx - 27, y: y + 48, width: 0, height: 6, rx: 3 }, D);
+      svg("rect", { class: "socbg", x: cx - 27, y: y + 57, width: 54, height: 6, rx: 3 }, D);
+      bar = svg("rect", { class: "socfg", x: cx - 27, y: y + 57, width: 0, height: 6, rx: 3 }, D);
     }
     updaters.push((i) => {
       v.textContent = kw(g("p." + name, i), true).replace(" kW", "");
+      cu.textContent = S["i." + name] ? amp(g("i." + name, i)) : "";
       if (bar) {
         const soc = g("soc." + name, i);
         bar.setAttribute("width", Math.max(0, 54 * soc));
@@ -260,7 +276,7 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
     const flowVal = (i) => g("p." + name, i);
     wire(`M${cx},180 L${cx},225`, flowVal);
     wire(`M${cx},285 L${cx},330`, flowVal);
-    svg("rect", { class: "ibr", x: cx - 78, y: 225, width: 156, height: 60, rx: 3 }, D);
+    svg("rect", { class: "ibr", x: cx - 92, y: 225, width: 184, height: 60, rx: 3 }, D);
     const a = svg("text", { class: "ttl", x: cx, y: 244, "text-anchor": "middle", "font-size": 12 }, D);
     const b = svg("text", { class: "val", x: cx, y: 262, "text-anchor": "middle" }, D);
     const c = svg("text", { class: "dim", x: cx, y: 277, "text-anchor": "middle", "font-size": 10 }, D);
@@ -268,7 +284,8 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
       const p = g("p." + name, i);
       a.textContent = label + " · " + (g("gfm." + name, i) > 0.5 ? "grid-forming" : "grid-following");
       b.textContent = kw(Math.abs(p));
-      c.textContent = Math.abs(p) < 0.05 ? "no transfer" : p > 0 ? "AC → DC" : "DC → AC";
+      const dir = Math.abs(p) < 0.05 ? "no transfer" : p > 0 ? "AC → DC" : "DC → AC";
+      c.textContent = S["iac." + name] ? dir + " · AC " + amp(g("iac." + name, i)) + " · DC " + amp(g("idc." + name, i)) : dir;
     });
   }
 
@@ -280,12 +297,13 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
 
   // AC side
   wire("M600,60 L600,110", (i) => g("p.grid", i));
-  svg("rect", { class: "box", x: 530, y: 10, width: 140, height: 50, rx: 3 }, D);
+  svg("rect", { class: "box", x: 515, y: 10, width: 170, height: 50, rx: 3 }, D);
   svg("text", { class: "ttl", x: 600, y: 30, "text-anchor": "middle", "font-size": 12 }, D, "Utility grid");
   const gridTxt = svg("text", { class: "val", x: 600, y: 49, "text-anchor": "middle" }, D);
   updaters.push((i) => {
     const p = g("p.grid", i), on = g("closed.grid", i) > 0.5;
-    gridTxt.textContent = !on ? "disconnected" : kw(Math.abs(p)) + (p >= 0 ? " import" : " export");
+    gridTxt.textContent = !on ? "disconnected" : kw(Math.abs(p)) + (p >= 0 ? " import" : " export")
+      + (S["i.grid"] ? " · " + amp(g("i.grid", i)) : "");
   });
   const acIbr = (n, i) => { const p = g("p." + n, i); return p >= 0 ? p / 0.97 : p * 0.97; };
   wire("M420,110 L420,145 L250,145 L250,180", (i) => g("closed.feeder_AC1", i) > 0.5 ? -g("p.ACLoad.1", i) + acIbr("IBR01", i) : 0);
@@ -301,7 +319,7 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
   const tieTxt = svg("text", { class: "dim", x: 500, y: 384, "text-anchor": "middle" }, D);
   updaters.push((i) => {
     const p = g("i.tie", i) * g("v.DC1", i) / 1000;
-    tieTxt.textContent = g("closed.tie", i) < 0.5 ? "Tie-line open" : "Tie-line " + kw(Math.abs(p)) + (Math.abs(p) < 0.05 ? "" : p > 0 ? " →" : " ←");
+    tieTxt.textContent = g("closed.tie", i) < 0.5 ? "Tie-line open" : "Tie-line " + kw(Math.abs(p)) + " · " + amp(g("i.tie", i)) + (Math.abs(p) < 0.05 ? "" : p > 0 ? " →" : " ←");
   });
   [["feeder_MG1", 250, "DC1"], ["feeder_MG2", 660, "DCC"], ["feeder_MG3", 1010, "DCC"]].forEach(([n, x, up]) => {
     wire(`M${x},330 L${x},500`, (i) => g("i." + n, i) * g("v." + up, i) / 1000);
@@ -326,6 +344,8 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
   bus("MG3", 865, 1155, 500, "dc", "", 1155, 489, "end");
   breaker("grid", 600, 85); breaker("feeder_AC1", 335, 145); breaker("feeder_AC2", 865, 145);
   breaker("tie", 500, 362); breaker("feeder_MG1", 250, 365); breaker("feeder_MG2", 660, 365); breaker("feeder_MG3", 1010, 365);
+  amps("i.feeder_AC1", 335, 138, "middle"); amps("i.feeder_AC2", 865, 138, "middle");
+  amps("i.feeder_MG1", 260, 392); amps("i.feeder_MG2", 670, 392); amps("i.feeder_MG3", 1020, 392);
 
   /* ------------------------------------------------------------------ status + tiles */
   const keys = Object.keys(S);
@@ -350,7 +370,10 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
     const v = html("div", "v", t), d = html("div", "d", t);
     return (value, unit, detail) => { v.textContent = value + " "; html("small", "", v, unit); d.textContent = detail; };
   }
-  const tV = tile("Lowest DC bus voltage"), tF = tile("AC frequency"), tG = tile("Grid exchange"),
+  const acBuses = keys.filter((k) => k.startsWith("vac.")).map((k) => k.slice(4));
+  const shedKeys = keys.filter((k) => k.startsWith("shed."));
+  const tV = tile("Lowest DC bus voltage"), tA = acBuses.length ? tile("Lowest AC bus voltage") : null,
+    tF = tile("AC frequency"), tG = tile("Grid exchange"),
     tL = tile("Load served"), tR = tile("Renewable output"), tS = tile("Storage, net"), tFC = tile("Fuel cells");
 
   updaters.push((i) => {
@@ -374,7 +397,14 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
     tF(f.toFixed(3), "Hz", (f - F0 >= 0 ? "+" : "−") + Math.abs(f - F0).toFixed(3) + " Hz from nominal");
     const pg = g("p.grid", i);
     tG(Math.abs(pg).toFixed(1), "kW", !on ? "Grid disconnected" : pg >= 0 ? "Importing" : "Exporting");
-    tL((-sum(loadKeys, i)).toFixed(1), "kW", loadKeys.length + " AC and DC loads");
+    if (tA) {
+      let alo = Infinity, aBus = "";
+      acBuses.forEach((b) => { if (g("energized." + b, i) > 0.5 && g("vac." + b, i) < alo) { alo = g("vac." + b, i); aBus = b; } });
+      if (alo === Infinity) tA("0", "V", "All AC buses de-energised");
+      else tA(alo.toFixed(0), "V", (alo / AN).toFixed(3) + " pu at " + aBus + " · nominal " + AN + " V");
+    }
+    const shed = sum(shedKeys, i);
+    tL((-sum(loadKeys, i)).toFixed(1), "kW", shed > 0.05 ? shed.toFixed(1) + " kW non-critical load shed" : loadKeys.length + " AC and DC loads");
     tR(sum(renKeys, i, "p.").toFixed(1), "kW", "of " + sum(renKeys, i, "avail.").toFixed(1) + " kW available");
     const ps = sum(stoKeys, i, "p.");
     tS(Math.abs(ps).toFixed(1), "kW", Math.abs(ps) < 0.05 ? "Idle" : ps > 0 ? "Discharging" : "Charging");
@@ -387,10 +417,22 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
     .sort((a, b) => Object.keys(TYPE_COLOR).indexOf(a.split(".")[1]) - Object.keys(TYPE_COLOR).indexOf(b.split(".")[1]))
     .map((n) => ({ key: (pre || "p.") + n, label: NAMES[n.split(".")[1]], color: TYPE_COLOR[n.split(".")[1]] }));
   const CHARTS = [
-    { title: "DC bus voltage (V)", digits: 0, series: [
+    { title: "DC bus voltage (V), dashed lines are the ±5% band", digits: 0, band: [VN * 0.95, VN * 1.05], series: [
       { key: "v.DC1", label: "DC bus 1", color: "--s1" }, { key: "v.DCC", label: "Common DC bus", color: "--s2" },
       { key: "v.MG1", label: "Microgrid 01", color: "--s3" }, { key: "v.MG2", label: "Microgrid 02", color: "--s4" },
       { key: "v.MG3", label: "Microgrid 03", color: "--s5" }] },
+    { title: "AC bus voltage (V, line-to-line)", digits: 0, need: "vac.MAIN", band: [AN * 0.95, AN * 1.05], series: [
+      { key: "vac.MAIN", label: "Main AC bus", color: "--s1" }, { key: "vac.AC1", label: "AC bus 1", color: "--s2" },
+      { key: "vac.AC2", label: "AC bus 2", color: "--s3" }] },
+    { title: "DC feeder and tie-line current (A)", digits: 1, need: "i.feeder_MG1", series: [
+      { key: "i.feeder_MG1", label: "Feeder MG1", color: "--s1" }, { key: "i.feeder_MG2", label: "Feeder MG2", color: "--s2" },
+      { key: "i.feeder_MG3", label: "Feeder MG3", color: "--s3" }, { key: "i.tie", label: "Tie-line", color: "--s4" }] },
+    { title: "AC current (A)", digits: 1, need: "iac.IBR01", series: [
+      { key: "i.grid", label: "Grid", color: "--s1" }, { key: "i.feeder_AC1", label: "Feeder AC1", color: "--s2" },
+      { key: "i.feeder_AC2", label: "Feeder AC2", color: "--s3" }, { key: "iac.IBR01", label: "IBR 01 AC", color: "--s4" },
+      { key: "iac.IBR02", label: "IBR 02 AC", color: "--s5" }] },
+    { title: "Source current into the bus (A)", digits: 1, tabs: ["MG1", "MG2", "MG3"], need: "i.MG1.Battery",
+      seriesFor: (mg) => mgSeries(mg, "i."), series: mgSeries("MG1", "i.") },
     { title: "AC frequency (Hz)", digits: 3, minSpan: 0.1, series: [
       { key: "f.MAIN", label: "Main AC bus", color: "--s1" }, { key: "f.AC1", label: "AC bus 1", color: "--s2" },
       { key: "f.AC2", label: "AC bus 2", color: "--s3" }] },
@@ -440,6 +482,7 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
       plot.textContent = ""; legend.textContent = ""; dots = []; vals = [];
       let lo = Infinity, hi = -Infinity;
       def.series.forEach((s) => S[s.key].forEach((v) => { if (v < lo) lo = v; if (v > hi) hi = v; }));
+      if (def.band) { lo = Math.min(lo, def.band[0]); hi = Math.max(hi, def.band[1]); }
       if (hi - lo < (def.minSpan || 1e-6)) { const m = (hi + lo) / 2, h = (def.minSpan || 1) / 2; lo = m - h; hi = m + h; }
       const step = niceStep(hi - lo, 4);
       lo = Math.floor(lo / step + 1e-9) * step; hi = Math.ceil(hi / step - 1e-9) * step;
@@ -455,6 +498,7 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
         svg("text", { x: sx(t), y: H - 5, "text-anchor": "middle" }, plot, +t.toFixed(2) + " s");
       svg("line", { class: "ax", x1: M.l, x2: W - M.r, y1: H - M.b, y2: H - M.b }, plot);
       DATA.events.forEach((e) => { svg("line", { class: "ev", x1: sx(e.t), x2: sx(e.t), y1: M.t, y2: H - M.b }, plot); });
+      if (def.band) def.band.forEach((b) => svg("line", { class: "band", x1: M.l, x2: W - M.r, y1: sy(b), y2: sy(b) }, plot));
       def.series.forEach((s) => {
         const a = S[s.key]; let d = "";
         for (let i = 0; i < N; i++) d += (i ? "L" : "M") + sx(T[i]).toFixed(1) + "," + sy(a[i]).toFixed(1);
@@ -494,8 +538,8 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
 
   /* ------------------------------------------------------------------ table */
   const tbl = $("table"), tcells = {};
-  const unitOf = (k) => k.startsWith("v.") ? "V" : k.startsWith("i.") ? "A" : k.startsWith("f.") ? "Hz"
-    : k.startsWith("soc.") ? "fraction" : k.startsWith("h2_kg.") ? "kg" : /^(p|avail|unserved)\./.test(k) ? "kW"
+  const unitOf = (k) => /^(v|vac)\./.test(k) ? "V" : /^(i|iac|idc)\./.test(k) ? "A" : k.startsWith("f.") ? "Hz"
+    : k.startsWith("soc.") ? "fraction" : k.startsWith("h2_kg.") ? "kg" : /^(p|avail|unserved|shed)\./.test(k) ? "kW"
     : k.startsWith("d.") ? "duty cycle" : k.startsWith("iL.") ? "A" : /^(vin|vref)\./.test(k) ? "V"
     : k.startsWith("irr.") ? "W/m²" : k.startsWith("wind.") ? "m/s" : k.startsWith("rpm.") ? "rpm"
     : k.startsWith("pitch.") ? "deg" : "0 / 1";

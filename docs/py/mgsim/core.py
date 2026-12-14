@@ -178,6 +178,32 @@ class Results:
         """Value of a signal at time t (nearest recorded sample)."""
         return float(self.signals[key][int(np.argmin(np.abs(self.t - t)))])
 
+    def band_report(self, nodes=None, v_nom=750.0, band=0.05, skip=()):
+        """How well DC bus voltages stay inside v_nom * (1 +- band).
+
+        nodes : DC bus names (default: every v.<node> signal)
+        skip  : (t0, t1) windows to leave out, e.g. the instant of a breaker
+                operation. Samples where a bus is de-energised (< 0.5 pu,
+                e.g. a dead island) are ignored.
+        Returns {node: dict(min, max, out_s, worst_pu)}; out_s is seconds
+        spent outside the band.
+        """
+        nodes = nodes or [k[2:] for k in self.keys("v.")]
+        dt = float(np.median(np.diff(self.t))) if len(self.t) > 1 else 0.0
+        keep = np.ones(len(self.t), bool)
+        for t0, t1 in skip:
+            keep &= ~((self.t >= t0) & (self.t <= t1))
+        out = {}
+        for n in nodes:
+            v = self.signals[f"v.{n}"]
+            m = keep & (v > 0.5 * v_nom)
+            vv = v[m]
+            bad = np.abs(vv / v_nom - 1.0) > band + 1e-9
+            out[n] = {"min": float(vv.min()), "max": float(vv.max()),
+                      "out_s": float(bad.sum() * dt),
+                      "worst_pu": float(vv[np.argmax(np.abs(vv - v_nom))] / v_nom)}
+        return out
+
     def to_csv(self, path):
         keys = list(self.signals)
         with open(path, "w", newline="") as f:
@@ -328,8 +354,9 @@ class Simulator:
             row[f"closed.{name}"] = 1.0 if self.dc.lines[name]["closed"] else 0.0
         for d in self.dev.values():
             d.signals(row)
+            row[f"i.{d.name}"] = d.i          # A into its DC bus
         if self.ac is not None:
-            self.ac.signals(row)
+            self.ac.signals(row, self.dc)
         for k, val in row.items():
             self._log.setdefault(k, []).append(val)
 

@@ -153,6 +153,8 @@ canvas.plot { width: 100%; height: 170px; display: block; }
         <h2>Loads &amp; renewables</h2>
         <label for="loadMG2">MG2 load <b id="loadMG2v">35 kW</b></label>
         <input id="loadMG2" type="range" min="5" max="90" value="35" step="1">
+        <label for="loadDCC">Common DC load <b id="loadDCCv">20 kW</b></label>
+        <input id="loadDCC" type="range" min="0" max="90" value="20" step="1">
         <label for="pv">Solar irradiance <b id="pvv">1000 W/m²</b></label>
         <input id="pv" type="range" min="0" max="1100" value="1000" step="10">
         <label for="wind">Mean wind speed <b id="windv">11 m/s</b></label>
@@ -163,7 +165,9 @@ canvas.plot { width: 100%; height: 170px; display: block; }
         <p class="note" style="color:var(--ink2)">Open the <b>Utility grid</b> breaker: both IBRs switch to
         grid-forming and frequency droops. Then open the <b>DC tie-line</b> and watch the two sides separate.
         Drag irradiance down and watch the MPPT chase the new maximum power point; push wind above
-        12 m/s and the pitch control caps the turbine at rated power.</p>
+        12 m/s and the pitch control caps the turbine at rated power. Island the grid and push the
+        <b>Common DC load</b> up: the buses stay inside ±5%, with EV charging and then non-critical load
+        backing off first.</p>
       </section>
     </aside>
 
@@ -178,6 +182,7 @@ canvas.plot { width: 100%; height: 170px; display: block; }
           <span><i class="ksw" style="background:var(--s2)"></i>DC bus</span>
           <span><i class="ksq"></i>Closed</span><span><i class="ksq open"></i>Open</span>
           <span>Moving dashes show power-flow direction.</span>
+          <span>DC buses show voltage; AC buses show line-to-line voltage (480 V nominal) and frequency. Currents in A.</span>
         </div>
       </section>
       <section class="charts" id="charts"></section>
@@ -186,8 +191,11 @@ canvas.plot { width: 100%; height: 170px; display: block; }
 
   <p class="note">Every source runs behind an averaged DC/DC converter with its own control loops: MPPT for solar,
   optimal-torque MPPT and pitch control for wind, droop + bus-voltage PI for the batteries, slew-limited droop for the
-  fuel cells, CC-CV for the EVs, each with an inner inductor-current PI setting the duty cycle. AC side is active power
-  and frequency only. Browser mode runs at a 1 ms step with the damped (Euler) solver, so fast L-C transients are smoothed. All ratings are placeholder
+  fuel cells, CC-CV for the EVs, each with an inner inductor-current PI setting the duty cycle. Secondary control
+  holds the microgrid buses at 750 V; if demand exceeds supply, EV charging and then the non-critical share of the DC
+  loads back off (DC bus signalling) so voltage stays within ±5%. AC side is active power and frequency, with
+  480 V line-to-line voltage set by the grid or the grid-forming IBRs (limited by their DC bus); AC currents assume
+  unity power factor. Browser mode runs at a 1 ms step with the damped (Euler) solver, so fast L-C transients are smoothed. All ratings are placeholder
   values, not testbed data. Source: the <code>mgsim</code> package in this repository.</p>
   </div>
 </div>
@@ -238,7 +246,8 @@ def tick(dt_sim):
         row["closed." + name] = 1.0 if ln["closed"] else 0.0
     for d in SIM.dev.values():
         d.signals(row)
-    SIM.ac.signals(row)
+        row["i." + d.name] = d.i
+    SIM.ac.signals(row, SIM.dc)
     return json.dumps({k: round(float(v), 4) for k, v in row.items()})
 
 def control(cmd, name, value):
@@ -287,7 +296,8 @@ reset()
   };
   const kw = (x, signed) => (signed && x > 0.05 ? "+" : "") +
     (Math.abs(x) < 0.05 ? "0.0" : (x / 1000).toFixed(1)).replace("-", "−") + " kW";
-  const VN = 750, F0 = 60;
+  const VN = 750, F0 = 60, AN = 480;
+  const amp = (x) => Math.abs(x).toFixed(Math.abs(x) < 10 ? 1 : 0) + " A";
   const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   /* ---------------- diagram (same geometry as the playback page) ---------------- */
@@ -304,12 +314,16 @@ reset()
       if (kind === "ac") {
         const live = G("energized." + key) > 0.5;
         ln.setAttribute("class", "bus ac" + (live ? "" : " dead"));
-        tx.textContent = label + " · " + (live ? G("f." + key).toFixed(3) + " Hz" : "de-energised");
+        tx.textContent = label + " · " + (live ? G("vac." + key).toFixed(0) + " V · " + G("f." + key).toFixed(3) + " Hz" : "de-energised");
       } else {
         const v = G("v." + key);
         tx.textContent = (label ? label + " · " : "") + v.toFixed(0) + " V (" + (v / VN).toFixed(2) + " pu)";
       }
     });
+  }
+  function amps(key, x, y, anchor) {
+    const tx = svg("text", { class: "dim", x, y, "text-anchor": anchor || "start", "font-size": 10 }, D);
+    updaters.push(() => { tx.textContent = amp(G(key)); });
   }
   function breaker(name, x, y) {
     const r = svg("rect", { class: "brk", x: x - 7, y: y - 7, width: 14, height: 14 }, D);
@@ -324,10 +338,15 @@ reset()
   }
   function loadBox(name, x, y, w, label, path) {
     wire(path, () => -G("p." + name));
-    svg("rect", { class: "box", x, y, width: w, height: 50, rx: 3 }, D);
-    svg("text", { class: "dim", x: x + w / 2, y: y + 19, "text-anchor": "middle" }, D, label);
-    const v = svg("text", { class: "val", x: x + w / 2, y: y + 38, "text-anchor": "middle" }, D);
-    updaters.push(() => { v.textContent = kw(-G("p." + name)); });
+    svg("rect", { class: "box", x, y, width: w, height: 58, rx: 3 }, D);
+    svg("text", { class: "dim", x: x + w / 2, y: y + 17, "text-anchor": "middle" }, D, label);
+    const v = svg("text", { class: "val", x: x + w / 2, y: y + 34, "text-anchor": "middle" }, D);
+    const a = svg("text", { class: "dim", x: x + w / 2, y: y + 50, "text-anchor": "middle", "font-size": 10 }, D);
+    updaters.push(() => {
+      v.textContent = kw(-G("p." + name));
+      const shed = G("shed." + name);
+      a.textContent = amp(G("i." + name)) + (shed > 50 ? " · " + (shed / 1000).toFixed(1) + " kW shed" : "");
+    });
   }
   const NAMES = { Battery: "Battery", FuelCell: "Fuel cell", EV: "EV", SolarPV: "Solar PV", Wind: "Wind", SuperCap: "SuperCap" };
   function device(name, cx) {
@@ -335,15 +354,17 @@ reset()
     wire(`M${cx},${y} L${cx},500`, () => G("p." + name));
     svg("rect", { class: "box", x, y, width: 70, height: 80, rx: 3 }, D);
     svg("text", { x: cx, y: y + 18, "text-anchor": "middle" }, D, NAMES[kind]);
-    const v = svg("text", { class: "val", x: cx, y: y + 38, "text-anchor": "middle" }, D);
-    const extra = svg("text", { class: "dim", x: cx, y: y + 71, "text-anchor": "middle", "font-size": 10 }, D);
+    const v = svg("text", { class: "val", x: cx, y: y + 36, "text-anchor": "middle" }, D);
+    const cu = svg("text", { class: "dim", x: cx, y: y + 50, "text-anchor": "middle", "font-size": 10 }, D);
+    const extra = svg("text", { class: "dim", x: cx, y: y + 74, "text-anchor": "middle", "font-size": 10 }, D);
     let bar = null;
     if (("soc." + name) in F) {
-      svg("rect", { class: "socbg", x: cx - 27, y: y + 48, width: 54, height: 6, rx: 3 }, D);
-      bar = svg("rect", { class: "socfg", x: cx - 27, y: y + 48, width: 0, height: 6, rx: 3 }, D);
+      svg("rect", { class: "socbg", x: cx - 27, y: y + 57, width: 54, height: 6, rx: 3 }, D);
+      bar = svg("rect", { class: "socfg", x: cx - 27, y: y + 57, width: 0, height: 6, rx: 3 }, D);
     }
     updaters.push(() => {
       v.textContent = kw(G("p." + name), true).replace(" kW", "");
+      cu.textContent = amp(G("i." + name));
       if (bar) {
         const soc = G("soc." + name);
         bar.setAttribute("width", Math.max(0, 54 * soc));
@@ -357,7 +378,7 @@ reset()
     const val = () => G("p." + name);
     wire(`M${cx},180 L${cx},225`, val);
     wire(`M${cx},285 L${cx},330`, val);
-    svg("rect", { class: "ibr", x: cx - 78, y: 225, width: 156, height: 60, rx: 3 }, D);
+    svg("rect", { class: "ibr", x: cx - 92, y: 225, width: 184, height: 60, rx: 3 }, D);
     const a = svg("text", { class: "ttl", x: cx, y: 244, "text-anchor": "middle", "font-size": 12 }, D);
     const b = svg("text", { class: "val", x: cx, y: 262, "text-anchor": "middle" }, D);
     const c = svg("text", { class: "dim", x: cx, y: 277, "text-anchor": "middle", "font-size": 10 }, D);
@@ -365,7 +386,8 @@ reset()
       const p = G("p." + name);
       a.textContent = label + " · " + (G("gfm." + name) > 0.5 ? "grid-forming" : "grid-following");
       b.textContent = kw(Math.abs(p));
-      c.textContent = Math.abs(p) < 50 ? "no transfer" : p > 0 ? "AC → DC" : "DC → AC";
+      c.textContent = (Math.abs(p) < 50 ? "no transfer" : p > 0 ? "AC → DC" : "DC → AC")
+        + " · AC " + amp(G("iac." + name)) + " · DC " + amp(G("idc." + name));
     });
   }
   [[30, 440, "Microgrid 01"], [500, 320, "Microgrid 02"], [850, 320, "Microgrid 03"]].forEach(([x, w, t]) => {
@@ -373,12 +395,12 @@ reset()
     svg("text", { class: "ttl", x: x + w / 2, y: 715, "text-anchor": "middle" }, D, t);
   });
   wire("M600,60 L600,110", () => G("p.grid"));
-  svg("rect", { class: "box", x: 530, y: 10, width: 140, height: 50, rx: 3 }, D);
+  svg("rect", { class: "box", x: 515, y: 10, width: 170, height: 50, rx: 3 }, D);
   svg("text", { class: "ttl", x: 600, y: 30, "text-anchor": "middle", "font-size": 12 }, D, "Utility grid");
   const gridTxt = svg("text", { class: "val", x: 600, y: 49, "text-anchor": "middle" }, D);
   updaters.push(() => {
     const p = G("p.grid"), on = G("closed.grid") > 0.5;
-    gridTxt.textContent = !on ? "disconnected" : kw(Math.abs(p)) + (p >= 0 ? " import" : " export");
+    gridTxt.textContent = !on ? "disconnected" : kw(Math.abs(p)) + (p >= 0 ? " import" : " export") + " · " + amp(G("i.grid"));
   });
   const acIbr = (n) => { const p = G("p." + n); return p >= 0 ? p / 0.97 : p * 0.97; };
   wire("M420,110 L420,145 L250,145 L250,180", () => G("closed.feeder_AC1") > 0.5 ? -G("p.ACLoad.1") + acIbr("IBR01") : 0);
@@ -393,7 +415,7 @@ reset()
   updaters.push(() => {
     const p = G("i.tie") * G("v.DC1");
     tieTxt.textContent = G("closed.tie") < 0.5 ? "Tie-line open" :
-      "Tie-line " + kw(Math.abs(p)) + (Math.abs(p) < 50 ? "" : p > 0 ? " →" : " ←");
+      "Tie-line " + kw(Math.abs(p)) + " · " + amp(G("i.tie")) + (Math.abs(p) < 50 ? "" : p > 0 ? " →" : " ←");
   });
   [["feeder_MG1", 250, "DC1"], ["feeder_MG2", 660, "DCC"], ["feeder_MG3", 1010, "DCC"]].forEach(([n, x, up]) => {
     wire(`M${x},330 L${x},500`, () => G("i." + n) * G("v." + up));
@@ -416,6 +438,8 @@ reset()
   bus("MG3", 865, 1155, 500, "dc", "", 1155, 489, "end");
   breaker("grid", 600, 85); breaker("feeder_AC1", 335, 145); breaker("feeder_AC2", 865, 145);
   breaker("tie", 500, 362); breaker("feeder_MG1", 250, 365); breaker("feeder_MG2", 660, 365); breaker("feeder_MG3", 1010, 365);
+  amps("i.feeder_AC1", 335, 136, "middle"); amps("i.feeder_AC2", 865, 136, "middle");
+  amps("i.feeder_MG1", 262, 392); amps("i.feeder_MG2", 672, 392); amps("i.feeder_MG3", 1022, 392);
 
   /* ---------------- status + tiles ---------------- */
   const keys = Object.keys(F);
@@ -433,25 +457,32 @@ reset()
   }
   const pGrid = pill("Grid"), pI1 = pill("IBR 01"), pI2 = pill("IBR 02"),
     pVolt = pill("DC voltage"), pUns = pill("AC load");
+  const acBuses = keys.filter((k) => k.startsWith("vac.")).map((k) => k.slice(4));
+  const shedKeys = keys.filter((k) => k.startsWith("shed."));
   function tile(label) {
     const t = html("div", "tile", $("tiles"));
     html("div", "k", t, label);
     const v = html("div", "v", t), d = html("div", "d", t);
     return (value, unit, detail) => { v.textContent = value + " "; html("small", "", v, unit); d.textContent = detail; };
   }
-  const tV = tile("Lowest DC bus"), tF = tile("AC frequency"), tG = tile("Grid exchange"),
+  const tV = tile("Lowest DC bus"), tA = tile("Lowest AC bus"), tF = tile("AC frequency"), tG = tile("Grid exchange"),
     tL = tile("Load served"), tR = tile("Renewables"), tS = tile("Storage, net");
   updaters.push(() => {
     const on = G("closed.grid") > 0.5;
     pGrid(on ? "good" : "warn", on ? "✓" : "!", on ? "Connected" : "Islanded");
     pI1("", "~", G("gfm.IBR01") > 0.5 ? "Grid-forming" : "Grid-following");
     pI2("", "~", G("gfm.IBR02") > 0.5 ? "Grid-forming" : "Grid-following");
-    let lo = Infinity, loBus = "";
-    dcBuses.forEach((b) => { const v = G("v." + b); if (v < lo) { lo = v; loBus = b; } });
-    const pu = lo / VN;
-    if (pu < 0.9) pVolt("crit", "✕", pu.toFixed(2) + " pu");
-    else if (pu < 0.95) pVolt("warn", "!", pu.toFixed(2) + " pu");
+    let lo = Infinity, hi = -Infinity, loBus = "";
+    dcBuses.forEach((b) => { const v = G("v." + b); if (v > 1 && v < lo) { lo = v; loBus = b; } if (v > hi) hi = v; });
+    if (lo === Infinity) lo = 0;
+    const pu = lo / VN, puHi = hi / VN;
+    if (pu < 0.9) pVolt("crit", "✕", pu.toFixed(3) + " pu");
+    else if (pu < 0.95 || puHi > 1.05) pVolt("warn", "!", (pu < 0.95 ? pu : puHi).toFixed(3) + " pu, outside ±5%");
     else pVolt("good", "✓", "Within ±5%");
+    let alo = Infinity, aBus = "";
+    acBuses.forEach((b) => { if (G("energized." + b) > 0.5 && G("vac." + b) < alo) { alo = G("vac." + b); aBus = b; } });
+    if (alo === Infinity) tA("0", "V", "all AC buses de-energised");
+    else tA(alo.toFixed(0), "V", (alo / AN).toFixed(3) + " pu at " + aBus + " · nominal 480 V");
     const uns = sum(unservedKeys);
     pUns(uns > 50 ? "crit" : "good", uns > 50 ? "✕" : "✓", uns > 50 ? kw(uns) + " unserved" : "Served");
     tV(pu.toFixed(3), "pu", lo.toFixed(0) + " V at " + loBus);
@@ -459,7 +490,8 @@ reset()
     tF(f.toFixed(3), "Hz", (f >= F0 ? "+" : "−") + Math.abs(f - F0).toFixed(3) + " Hz");
     const pg = G("p.grid");
     tG(Math.abs(pg / 1000).toFixed(1), "kW", !on ? "Disconnected" : pg >= 0 ? "Importing" : "Exporting");
-    tL((-sum(loadKeys) / 1000).toFixed(1), "kW", "all AC and DC loads");
+    const shed = sum(shedKeys);
+    tL((-sum(loadKeys) / 1000).toFixed(1), "kW", shed > 50 ? (shed / 1000).toFixed(1) + " kW non-critical load shed" : "all AC and DC loads");
     tR((sum(renKeys, "p.") / 1000).toFixed(1), "kW", "of " + (sum(renKeys, "avail.") / 1000).toFixed(1) + " kW available");
     const ps = sum(stoKeys, "p.");
     tS(Math.abs(ps / 1000).toFixed(1), "kW", Math.abs(ps) < 50 ? "Idle" : ps > 0 ? "Discharging" : "Charging");
@@ -469,10 +501,18 @@ reset()
   const WINDOW = 20;                       // seconds shown
   const buf = { t: [] };                   // rolling buffers
   const CHARTS = [
-    { title: "DC bus voltage (V)", digits: 0, series: [
+    { title: "DC bus voltage (V), dashed: ±5% band", digits: 0, band: [VN * 0.95, VN * 1.05], series: [
       ["v.DC1", "DC bus 1", "--s1"], ["v.DCC", "Common", "--s2"], ["v.MG1", "MG1", "--s3"],
       ["v.MG2", "MG2", "--s4"], ["v.MG3", "MG3", "--s5"]] },
+    { title: "AC bus voltage (V, line-to-line), dashed: ±5% band", digits: 0, band: [AN * 0.95, AN * 1.05], series: [
+      ["vac.MAIN", "Main", "--s1"], ["vac.AC1", "AC bus 1", "--s2"], ["vac.AC2", "AC bus 2", "--s3"]] },
     { title: "AC frequency (Hz)", digits: 3, minSpan: 0.08, series: [["f.MAIN", "Main AC bus", "--s1"]] },
+    { title: "DC feeder and tie-line current (A)", digits: 1, series: [
+      ["i.feeder_MG1", "Feeder MG1", "--s1"], ["i.feeder_MG2", "Feeder MG2", "--s2"],
+      ["i.feeder_MG3", "Feeder MG3", "--s3"], ["i.tie", "Tie-line", "--s4"]] },
+    { title: "AC current (A)", digits: 1, series: [
+      ["i.grid", "Grid", "--s1"], ["iac.IBR01", "IBR 01 AC", "--s2"], ["iac.IBR02", "IBR 02 AC", "--s3"],
+      ["i.ACLoad.common", "Common AC load", "--s4"]] },
     { title: "IBR and grid power (kW)", digits: 1, scale: 1e-3, series: [
       ["p.IBR01", "IBR 01 → DC", "--s1"], ["p.IBR02", "IBR 02 → DC", "--s2"], ["p.grid", "Grid import", "--s3"]] },
     { title: "Storage state of charge (%)", digits: 1, scale: 100, minSpan: 2, series:
@@ -508,6 +548,7 @@ reset()
       def.series.forEach(([k]) => buf[k].forEach((v) => { if (v < lo) lo = v; if (v > hi) hi = v; }));
       lo *= sc; hi *= sc;
       if (!isFinite(lo)) { lo = 0; hi = 1; }
+      if (def.band) { lo = Math.min(lo, def.band[0]); hi = Math.max(hi, def.band[1]); }
       if (hi - lo < (def.minSpan || 1e-6)) { const m = (hi + lo) / 2, h2 = (def.minSpan || 1) / 2; lo = m - h2; hi = m + h2; }
       const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
       const ML = 44, MB = 16, MT = 4;
@@ -519,6 +560,11 @@ reset()
         const v = lo + (hi - lo) * n / 3, y = sy(v / sc);
         ctx.beginPath(); ctx.moveTo(ML, y); ctx.lineTo(W - 6, y); ctx.stroke();
         ctx.textAlign = "right"; ctx.fillText(v.toFixed(def.digits > 1 ? 2 : def.digits), ML - 5, y + 4);
+      }
+      if (def.band) {
+        ctx.save(); ctx.strokeStyle = css("--crit"); ctx.globalAlpha = 0.55; ctx.setLineDash([6, 4]);
+        def.band.forEach((b) => { const y = sy(b / sc); ctx.beginPath(); ctx.moveTo(ML, y); ctx.lineTo(W - 6, y); ctx.stroke(); });
+        ctx.restore();
       }
       ctx.textAlign = "center";
       for (let t = Math.ceil(t0 / 5) * 5; t <= t1; t += 5) ctx.fillText(t.toFixed(0) + "s", sx(t), H - 3);
@@ -556,12 +602,13 @@ reset()
     });
   };
   slider("loadMG2", "MG2.Load", "load", "kW", 1000);
+  slider("loadDCC", "DCLoad.common", "load", "kW", 1000);
   slider("pv", "MG1.SolarPV", "irr", "W/m²", 1);
   slider("wind", "MG1.Wind", "wind", "m/s", 1);
   $("resetbtn").addEventListener("click", async () => {
     await py.runPythonAsync("reset()");
     buf.t.length = 0; CHARTS.forEach((c) => c.series.forEach(([k]) => { buf[k].length = 0; }));
-    ["loadMG2|35|kW", "pv|1000|W/m²", "wind|11|m/s"].forEach((s) => {
+    ["loadMG2|35|kW", "loadDCC|20|kW", "pv|1000|W/m²", "wind|11|m/s"].forEach((s) => {
       const [id, v, u] = s.split("|"); $(id).value = v; $(id + "v").textContent = v + " " + u;
     });
     F = JSON.parse(pyTick(0));
@@ -583,6 +630,7 @@ reset()
       for (const k in buf) if (k !== "t") buf[k].push(F[k]);
       if (buf.t.length > 3000) { buf.t.splice(0, 500); for (const k in buf) if (k !== "t") buf[k].splice(0, 500); }
       updaters.forEach((u) => u());
+      refreshSwitches();
       chartUpd.forEach((c) => c());
       if (!reduced) flows.forEach((f) => {
         const v = f.value(), m = Math.abs(v) / 1000;

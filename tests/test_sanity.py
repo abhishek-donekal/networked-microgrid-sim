@@ -61,13 +61,17 @@ def test_ac_bus_without_any_source_is_dead():
 
 
 def test_isolated_microgrid_holds_voltage_and_restores():
-    sim = build_system(dt=DT)
+    p = default_params()
+    p["voltage_restoration"] = False
+    sim = build_system(p, dt=DT)
     sim.at(0.5, lambda s: s.breaker("feeder_MG3", False))
     sim.run(3.0)
     v_droop = sim.v("MG3")
     assert 0.90 * 750 < v_droop < 750          # droop alone: sags but holds
 
-    sim2 = build_system(dt=DT)
+    p2 = default_params()
+    p2["voltage_restoration"] = False
+    sim2 = build_system(p2, dt=DT)
     attach_voltage_restoration(sim2, nodes=("MG3",))
     sim2.at(0.5, lambda s: s.breaker("feeder_MG3", False))
     sim2.run(6.0)
@@ -121,3 +125,46 @@ def test_trapezoidal_line_current_matches_ohms_law():
     for name, ln in dc.lines.items():
         dv = dc.v[ln["a"]] - dc.v[ln["b"]]
         assert dc.line_current(name) == pytest.approx(dv / ln["R"], abs=0.5)
+
+
+# ---- voltage band, AC voltage and currents ---------------------------------
+@pytest.mark.parametrize("islanded", [False, True])
+def test_common_dc_load_step_stays_in_band(islanded):
+    """A large step on the common DC load keeps every DC bus within +-5 %."""
+    p = default_params()
+    p["dc_common_load"] = [(0, 20e3), (0.5, 90e3)]
+    sim = build_system(p, dt=DT)
+    if islanded:
+        sim.breaker("grid", False)
+    sim.initialize()
+    res = sim.run(3.0)
+    for bus, r in res.band_report(band=0.05).items():
+        assert r["out_s"] == 0.0, (bus, r)
+    if islanded:   # demand exceeds supply: EVs stop charging, non-critical load is shed
+        assert sum(res[k][-1] for k in res.keys("shed.")) > 0
+        ev_charging = sum(min(sim.dev[n].p, 0.0) for n in sim.dev if n.endswith(".EV"))
+        assert ev_charging > -2e3                 # ~33 kW of EV charging folded back to a trickle
+
+
+def test_ac_voltage_and_currents():
+    sim = build_system(dt=DT)
+    sim.initialize()
+    res = sim.run(0.2)
+    for n in ("MAIN", "AC1", "AC2"):
+        assert res.at("vac." + n, 0.1) == pytest.approx(480.0)
+    # I = P / (sqrt(3) V) for the three-phase AC load at unity power factor
+    assert res.at("i.ACLoad.common", 0.1) == pytest.approx(30e3 / (3 ** 0.5 * 480), rel=1e-3)
+    # DC device and line currents are recorded and match P = V I
+    assert res.at("i.MG1.Load", 0.1) * res.at("v.MG1", 0.1) == pytest.approx(
+        res.at("p.MG1.Load", 0.1), rel=1e-3)
+    assert "i.feeder_AC1" in res.signals and "idc.IBR01" in res.signals
+
+
+def test_islanded_ac_voltage_limited_by_dc_bus():
+    """A grid-forming IBR cannot form more AC voltage than its DC bus allows."""
+    sim = build_system(dt=DT)
+    sim.at(0.2, lambda s: s.breaker("grid", False))
+    sim.run(1.0)
+    assert sim.ac.v_node["MAIN"] == pytest.approx(480.0, rel=1e-3)
+    ibr = sim.ac.ibr["IBR01"]
+    assert ibr.v_ac_max(600.0) < 480.0 < ibr.v_ac_max(750.0)

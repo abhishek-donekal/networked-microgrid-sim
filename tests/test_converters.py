@@ -82,7 +82,9 @@ def test_pv_curtails_on_bus_overvoltage():
 
 # ---- battery --------------------------------------------------------------
 def test_battery_holds_bus_on_droop_line():
-    sim = build_system(quiet_params(), dt=DT)
+    p = quiet_params()
+    p["voltage_restoration"] = False          # primary droop only
+    sim = build_system(p, dt=DT)
     sim.initialize(3.0)
     sim.at(0.1, lambda s: s.breaker("feeder_MG3", False))      # MG3 alone
     sim.run(4.0)

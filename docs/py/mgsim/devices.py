@@ -158,17 +158,20 @@ class EV(Battery):
     """Electric vehicle.
 
     mode="charge" : constant-power charging at p_charge until full. Charging
-                    folds back linearly when the bus sags below 0.90 pu and
-                    stops at 0.80 pu.
+                    folds back linearly as the bus sags from 0.97 to 0.96 pu;
+                    below 0.96 pu it discharges (p_max at 0.95 pu) to support
+                    the bus while soc > soc_support (DC bus signalling).
     mode="v2g"    : behaves like a droop-controlled battery.
     mode="idle"   : plugged in, no power.
     """
 
     def __init__(self, name, node, p_max, energy_wh, p_charge=None, soc=0.4,
-                 mode="charge", **kw):
+                 mode="charge", fold=(0.96, 0.97), support=(0.95, 0.96),
+                 soc_support=0.3, **kw):
         super().__init__(name, node, p_max, energy_wh, soc=soc, **kw)
         self.p_charge = p_charge if p_charge is not None else p_max
         self.mode = mode
+        self.fold, self.support, self.soc_support = fold, support, soc_support
 
     def step(self, t, v, dt):
         if self.mode == "v2g":
@@ -176,10 +179,13 @@ class EV(Battery):
         if not self.connected or v < 1.0:
             self.i = self.p = 0.0
             return 0.0
-        p_ref = 0.0
+        p_ref, vpu = 0.0, v / self.v_nom
         if self.mode == "charge" and self.soc < self.soc_max:
-            fold = min(max((v / self.v_nom - 0.80) / 0.10, 0.0), 1.0)
-            p_ref = -self.p_charge * fold
+            lo, hi = self.fold
+            p_ref = -self.p_charge * min(max((vpu - lo) / (hi - lo), 0.0), 1.0)
+        if self.mode == "charge" and self.soc > self.soc_support:
+            lo, hi = self.support
+            p_ref += self.p_max * min(max((hi - vpu) / (hi - lo), 0.0), 1.0)
         self.i += lag(dt, self.tau) * (p_ref / v - self.i)
         self.p = self.i * v
         self.integrate(dt)
@@ -222,18 +228,40 @@ class Renewable(Device):
 
 class Load(Device):
     """Constant-power load. Below v_cp (pu) it behaves as a resistance so a
-    collapsing bus decays to zero instead of diverging."""
+    collapsing bus decays to zero instead of diverging.
 
-    def __init__(self, name, node, p, v_nom=750.0, v_cp=0.7):
+    flex : fraction of the load that is non-critical (0 = all critical). That
+           part is shed smoothly as the bus sags from shed[1] to shed[0] pu
+           (DC bus signalling), the last step before the voltage would leave
+           its +-5 % band. The shed power is recorded as shed.<name>.
+    """
+
+    def __init__(self, name, node, p, v_nom=750.0, v_cp=0.7, flex=0.0,
+                 shed=(0.95, 0.955)):
         super().__init__(name, node)
         self.demand = as_profile(p)
+        self.v_nom = v_nom
         self.v_min = v_cp * v_nom
+        self.flex, self.shed_band = flex, shed
+        self.shed = 0.0
+        self._k = 0.0
 
     def step(self, t, v, dt):
         if not self.connected:
-            self.i = self.p = 0.0
+            self.i = self.p = self.shed = 0.0
             return 0.0
         p = self.demand(t)
+        if self.flex:
+            lo, hi = self.shed_band
+            k = min(max((hi - v / self.v_nom) / (hi - lo), 0.0), 1.0)
+            self._k += lag(dt, 0.005) * (k - self._k)       # relay / contactor delay
+            self.shed = p * self.flex * self._k
+            p -= self.shed
         self.i = -p / v if v >= self.v_min else -p * v / self.v_min ** 2
         self.p = self.i * v
         return self.i
+
+    def signals(self, row):
+        row[f"p.{self.name}"] = self.p
+        if self.flex:
+            row[f"shed.{self.name}"] = self.shed

@@ -467,8 +467,10 @@ class EVCharger(BatteryConverter):
 
     mode="charge" : CC-CV charging. Constant current until the pack reaches
                     its CV voltage, then a PI loop holds that voltage while
-                    the current tapers. Charging folds back when the bus
-                    sags below 0.90 pu and stops at 0.80 pu.
+                    the current tapers. DC bus signalling: charging folds
+                    back as the bus sags from 0.97 to 0.96 pu, and below
+                    0.96 pu the charger discharges (up to p_max at 0.95 pu)
+                    to support the bus, while the pack is above soc_support.
     mode="v2g"    : regulates the bus like a battery (droop + voltage PI).
     mode="idle"   : plugged in, no power.
     """
@@ -476,12 +478,14 @@ class EVCharger(BatteryConverter):
     restore_voltage = False
 
     def __init__(self, name, node, p_max, energy_wh, p_charge=None, soc=0.4,
-                 mode="charge", n_series=96, cell_v_max=4.15, **kw):
+                 mode="charge", n_series=96, cell_v_max=4.15, fold=(0.96, 0.97),
+                 support=(0.95, 0.96), soc_support=0.3, **kw):
         super().__init__(name, node, p_max, energy_wh, soc=soc, n_series=n_series, **kw)
         self.p_charge = p_charge if p_charge is not None else p_max
         self.i_cc = self.p_charge / (n_series * 3.7)
         self.v_cv = n_series * cell_v_max
         self.mode = mode
+        self.fold, self.support, self.soc_support = fold, support, soc_support
         self.pi_cv = PI(2.0, 20.0, 0.0, self.i_cc)
         self.pi_cv.reset(self.i_cc)
 
@@ -489,12 +493,16 @@ class EVCharger(BatteryConverter):
         if self.mode == "v2g":
             return super().outer(t, v, dt)
         self.pack.refresh()
+        vpu = v / self.v_nom
+        self.i_ref = 0.0
         if self.mode == "charge" and self.soc < self.soc_max:
             i_chg = self.pi_cv.step(self.v_cv - self.v_in(), dt)
-            fold = clamp((v / self.v_nom - 0.80) / 0.10, 0.0, 1.0)
-            self.i_ref = -i_chg * fold
-        else:
-            self.i_ref = 0.0
+            lo, hi = self.fold
+            self.i_ref = -i_chg * clamp((vpu - lo) / (hi - lo), 0.0, 1.0)
+        if self.mode == "charge" and self.soc > self.soc_support:
+            lo, hi = self.support
+            k = clamp((hi - vpu) / (hi - lo), 0.0, 1.0)
+            self.i_ref += k * self.p_max / max(self.v_in(), 1.0)
 
 
 # --------------------------------------------------------------------------

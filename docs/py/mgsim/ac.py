@@ -1,8 +1,15 @@
 """AC side: utility grid, AC buses, AC loads and the interlinking converters.
 
 The AC side is an ACTIVE-POWER (frequency) model. AC buses joined by closed
-breakers form an island that shares one frequency; AC line impedance, voltage
-magnitude and reactive power are not modelled.
+breakers form an island that shares one frequency; AC line impedance and
+reactive power are not modelled.
+
+Voltage (v_ll, line-to-line RMS, 480 V by default): a grid-tied island sits
+at the grid voltage. In a grid-forming island the IBRs regulate it to v_ll,
+but an inverter cannot make more AC voltage than its DC bus allows
+(space-vector PWM: V_LL,rms <= m_max * V_dc / sqrt(2)), so the AC voltage
+sags if the DC bus collapses. Currents are I = P / (sqrt(3) V), i.e. three
+phase at unity power factor, since reactive power is not modelled.
 
 Each island is one of:
   grid-tied : frequency = grid frequency, the grid is the slack. IBRs run
@@ -14,7 +21,16 @@ IBR power convention: p_dc > 0 means AC -> DC (rectifying, feeding the DC bus).
 """
 from __future__ import annotations
 
+import math
+
 from .core import as_profile, lag
+
+SQ3 = math.sqrt(3.0)
+
+
+def i_ac(p, v_ll):
+    """Line current (A) of a balanced three-phase flow p (W) at unity pf."""
+    return abs(p) / (SQ3 * v_ll) if v_ll > 1.0 else 0.0
 
 
 class ACLoad:
@@ -63,6 +79,10 @@ class IBR:
         """DC power needed (negative injection) to deliver p_out to the AC bus."""
         return -p_out / self.eta if p_out >= 0 else -p_out * self.eta
 
+    def v_ac_max(self, v_dc, m_max=0.98):
+        """Highest line-to-line RMS voltage the inverter can form from v_dc."""
+        return m_max * v_dc / math.sqrt(2.0)
+
     def capability(self, v_dc):
         """Deliverable AC power; folds back as the DC bus collapses."""
         k = min(max((v_dc / self.v_nom - 0.70) / 0.10, 0.0), 1.0)
@@ -70,8 +90,10 @@ class IBR:
 
 
 class ACSide:
-    def __init__(self, f_grid=60.0):
+    def __init__(self, f_grid=60.0, v_ll=480.0):
         self.f_grid = f_grid
+        self.v_ll = v_ll
+        self.v_node = {}
         self.grid_node = None
         self.grid_available = True      # set False to model a utility outage
         self.nodes = []
@@ -89,6 +111,7 @@ class ACSide:
     def add_node(self, name):
         self.nodes.append(name)
         self.f_node[name] = self.f_grid
+        self.v_node[name] = self.v_ll
 
     def add_grid(self, node, breaker_name="grid"):
         """Grid connects to `node` through a breaker called breaker_name."""
@@ -146,8 +169,10 @@ class ACSide:
                 demand += l.p
 
             grid_tied = has_grid and self.grid_available
+            v_target = 0.0
             if grid_tied:
                 f = self.f_grid
+                v_target = self.v_ll
                 p_draw = demand
                 for c in ibrs:
                     v = dc.v[dc.index[c.dc_node]]
@@ -178,6 +203,8 @@ class ACSide:
                         c.p_ac = c.ac_from_dc(c.p_dc)
                 if formers:
                     state = "island"
+                    v_target = min(self.v_ll, max(
+                        c.v_ac_max(dc.v[dc.index[c.dc_node]]) for c, _ in formers))
                     f, out, unserved = self._share(demand, formers)
                     for c, _ in formers:
                         target = c.dc_from_ac_out(out[c.name])
@@ -202,6 +229,7 @@ class ACSide:
             for n in nodes:
                 self.state[n] = state
                 self.f_node[n] += lag(dt, 0.05) * (f - self.f_node[n])
+                self.v_node[n] += lag(dt, 0.02) * (v_target - self.v_node[n])
 
     @staticmethod
     def _share(demand, formers):
@@ -230,16 +258,38 @@ class ACSide:
         return f0 - worst if demand > 0 else f0 + worst, out, unserved
 
     # ---- logging --------------------------------------------------------
-    def signals(self, row):
+    def line_power(self, name):
+        """Power (W) through an AC line toward its far node (b), i.e. what
+        the loads and IBRs downstream of it draw. Radial feeders only."""
+        ln = self.lines[name]
+        if not ln["closed"]:
+            return 0.0
+        if ln["a"] == "__grid__":
+            return self.p_grid
+        b = ln["b"]
+        return (sum(l.p for l in self.loads.values() if l.node == b)
+                + sum(c.p_ac for c in self.ibr.values() if c.ac_node == b))
+
+    def signals(self, row, dc=None):
         row["p.grid"] = self.p_grid
+        g = self.grid_node
+        row["i.grid"] = i_ac(self.p_grid, self.v_node.get(g, self.v_ll))
         for name, ln in self.lines.items():
             row[f"closed.{name}"] = 1.0 if ln["closed"] else 0.0
+            if ln["a"] != "__grid__":
+                row[f"i.{name}"] = i_ac(self.line_power(name), self.v_node[ln["b"]])
         for n in self.nodes:
             row[f"f.{n}"] = self.f_node[n]
+            row[f"vac.{n}"] = self.v_node[n]
             row[f"energized.{n}"] = 0.0 if self.state.get(n) == "dead" else 1.0
         for c in self.ibr.values():
             row[f"p.{c.name}"] = c.p_dc
             row[f"gfm.{c.name}"] = 1.0 if c.mode == "GFM" else 0.0
+            row[f"iac.{c.name}"] = i_ac(c.p_ac, self.v_node[c.ac_node])
+            if dc is not None:
+                v = dc.v[dc.index[c.dc_node]]
+                row[f"idc.{c.name}"] = c.p_dc / v if v >= 1.0 else 0.0
         for l in self.loads.values():
             row[f"p.{l.name}"] = -l.p
             row[f"unserved.{l.name}"] = l.unserved
+            row[f"i.{l.name}"] = i_ac(l.p, self.v_node[l.node])

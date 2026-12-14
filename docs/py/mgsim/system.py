@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 
 from .ac import ACLoad, ACSide, IBR
+from .control import attach_voltage_restoration
 from .converters import (BatteryConverter, Cloudy, EVCharger, FuelCellConverter,
                          PVAvail, PVBoost, SuperCapConverter, Turbulent, WindAvail,
                          WindConverter)
@@ -28,7 +29,14 @@ kWh = 1e3
 
 DEFAULTS = {
     "v_dc": 750.0,            # V, nominal DC bus voltage
+    "v_ac": 480.0,            # V, nominal AC bus voltage (line-to-line RMS)
     "f": 60.0,                # Hz
+    "v_band": 0.05,           # allowed DC voltage band, +-5 % (712.5 - 787.5 V)
+    "voltage_restoration": True,   # secondary control returns MG buses to 750 V
+    # Non-critical fraction of each DC load, shed smoothly between 0.955 and
+    # 0.95 pu so the bus stays inside its band when demand exceeds supply.
+    "load_flex": {"DCLoad.common": 0.5, "MG1.Load": 0.25, "MG2.Load": 0.25,
+                  "MG3.Load": 0.25},
     "bus_C": 10e-3,           # F, lumped capacitance of each DC bus
     "solver": "trapezoidal",  # "trapezoidal" (EMT-style) or "euler" (long runs)
     "converter_models": "detailed",   # "detailed": each source behind a DC/DC converter
@@ -118,7 +126,7 @@ def build_system(params=None, dt=1e-4, record_every=10):
     line("feeder_MG3", "DCC", "MG3")
     line("tie", "DC1", "DCC")
 
-    ac = ACSide(f_grid=p["f"])
+    ac = ACSide(f_grid=p["f"], v_ll=p.get("v_ac", 480.0))
     for node in ("MAIN", "AC1", "AC2"):
         ac.add_node(node)
     ac.add_grid("MAIN", "grid")
@@ -131,14 +139,19 @@ def build_system(params=None, dt=1e-4, record_every=10):
     ac.add_ibr(IBR("IBR02", "AC2", "DCC", v_nom=v, f0=p["f"], **p["ibr"]["IBR02"]))
 
     sim = Simulator(dc, ac, dt=dt, record_every=record_every)
-    sim.add(Load("DCLoad.common", "DCC", p["dc_common_load"], v_nom=v))
+    flex = p.get("load_flex", {})
+    sim.add(Load("DCLoad.common", "DCC", p["dc_common_load"], v_nom=v,
+                 flex=flex.get("DCLoad.common", 0.0)))
     ideal = p.get("converter_models", "detailed") == "ideal"
     kinds = IDEAL if ideal else DETAILED
     for mg in ("MG1", "MG2", "MG3"):
         cfg = p[mg]
-        sim.add(Load(f"{mg}.Load", mg, cfg["load"], v_nom=v))
+        sim.add(Load(f"{mg}.Load", mg, cfg["load"], v_nom=v,
+                     flex=flex.get(f"{mg}.Load", 0.0)))
         for kind, cls in kinds.items():
             if kind in cfg:
                 kw = _ideal_kwargs(kind, cfg[kind]) if ideal else cfg[kind]
                 sim.add(cls(f"{mg}.{kind}", mg, v_nom=v, **kw))
+    if p.get("voltage_restoration", True):
+        attach_voltage_restoration(sim, nodes=("MG1", "MG2", "MG3"), v_nom=v)
     return sim
