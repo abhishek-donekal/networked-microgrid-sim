@@ -33,6 +33,7 @@ DEFAULTS = {
     "f": 60.0,                # Hz
     "v_band": 0.05,           # allowed DC voltage band, +-5 % (712.5 - 787.5 V)
     "voltage_restoration": True,   # secondary control returns MG buses to 750 V
+    "frequency_restoration": True, # secondary control returns an island to 60 Hz
     # Non-critical fraction of each DC load, shed smoothly between 0.955 and
     # 0.95 pu so the bus stays inside its band when demand exceeds supply.
     "load_flex": {"DCLoad.common": 0.5, "MG1.Load": 0.25, "MG2.Load": 0.25,
@@ -152,6 +153,9 @@ def build_system(params=None, dt=1e-4, record_every=10):
             if kind in cfg:
                 kw = _ideal_kwargs(kind, cfg[kind]) if ideal else cfg[kind]
                 sim.add(cls(f"{mg}.{kind}", mg, v_nom=v, **kw))
+    if not p.get("frequency_restoration", True):
+        for c in ac.ibr.values():
+            c.ki_f = 0.0
     if p.get("voltage_restoration", True):
         attach_voltage_restoration(sim, nodes=("MG1", "MG2", "MG3"), v_nom=v)
     return sim

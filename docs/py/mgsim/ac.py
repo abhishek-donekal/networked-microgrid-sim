@@ -54,7 +54,7 @@ class IBR:
 
     def __init__(self, name, ac_node, dc_node, s_rated, v_nom=750.0, f0=60.0,
                  eta=0.97, droop_v=0.02, droop_f=0.01, tau=0.01, tau_f=0.05,
-                 gfl_mode="vdc_droop", auto_gfm=True):
+                 gfl_mode="vdc_droop", auto_gfm=True, ki_f=2.0, df_max=1.0):
         self.name, self.ac_node, self.dc_node = name, ac_node, dc_node
         self.s_rated = s_rated
         self.v_nom, self.f0 = v_nom, f0
@@ -71,6 +71,11 @@ class IBR:
         self.p_dc = 0.0           # power into the DC bus (W)
         self.p_ac = 0.0           # power drawn from the AC bus (W)
         self.f = f0
+        # secondary frequency restoration (grid-forming only): shifts the P-f
+        # droop line so the island returns to f0 after a load change.
+        # ki_f in 1/s (time constant 1/ki_f); 0 disables it.
+        self.ki_f, self.df_max = ki_f, df_max
+        self.df_sec = 0.0
 
     def ac_from_dc(self, p_dc):
         return p_dc / self.eta if p_dc >= 0 else p_dc * self.eta
@@ -180,6 +185,7 @@ class ACSide:
                         c.mode, target = "OFF", 0.0
                     else:
                         c.mode = "GFL"
+                        c.df_sec = 0.0
                         target = c.p_set
                         if c.gfl_mode == "vdc_droop":
                             target += (c.v_nom + c.dv_sec - v) / c.r_droop * v
@@ -206,6 +212,17 @@ class ACSide:
                     v_target = min(self.v_ll, max(
                         c.v_ac_max(dc.v[dc.index[c.dc_node]]) for c, _ in formers))
                     f, out, unserved = self._share(demand, formers)
+                    # secondary frequency control: every former shifts its droop
+                    # line by the same df, so load sharing is unchanged.
+                    df = sum(c.df_sec for c, _ in formers) / len(formers)
+                    ki = min(c.ki_f for c, _ in formers)
+                    lim = min(c.df_max for c, _ in formers)
+                    if ki > 0 and unserved == 0.0:
+                        df += dt * ki * (formers[0][0].f0 - (f + df))
+                        df = min(max(df, -lim), lim)
+                    for c, _ in formers:
+                        c.df_sec = df
+                    f += df
                     for c, _ in formers:
                         target = c.dc_from_ac_out(out[c.name])
                         c.p_dc += lag(dt, c.tau) * (target - c.p_dc)

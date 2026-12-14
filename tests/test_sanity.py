@@ -43,7 +43,9 @@ def test_islanding_switches_to_grid_forming():
     assert all(c.mode == "GFM" for c in ac.ibr.values())
     assert ac.p_grid == 0.0
     assert res.at("f.MAIN", 0.9) == pytest.approx(60.0)
-    assert 59.0 < res.at("f.MAIN", 1.9) < 60.0
+    f = res["f.MAIN"][res.t > 1.0]
+    assert 59.0 < f.min() < 59.95                 # primary droop dip
+    assert res.at("f.MAIN", 1.95) == pytest.approx(60.0, abs=0.05)   # restored
     # 70 kW of AC load, fully served, split equally between two equal IBRs
     assert sum(l.unserved for l in ac.loads.values()) == 0.0
     out = [-c.p_ac for c in ac.ibr.values()]

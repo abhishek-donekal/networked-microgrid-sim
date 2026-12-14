@@ -63,6 +63,10 @@ irradiance, `wind.<wt>`, `rpm.<wt>`, `pitch.<wt>`.
 - Secondary control (`p["voltage_restoration"] = True`, the default) pulls
   each microgrid bus back to 750 V after droop. It has anti-windup: it stops
   integrating once every source in that microgrid is at its limit.
+- Secondary frequency control (`p["frequency_restoration"] = True`) shifts
+  the grid-forming IBRs' P-f droop lines together. After islanding or a load
+  change, the island returns to 60 Hz in about 2 s, and load sharing is
+  unchanged.
 - DC bus signalling handles demand above supply, without any communication:
   - Between 0.97 and 0.96 pu, EVs fold their charging back to zero.
   - Between 0.96 and 0.95 pu, EVs with more than 30 % charge discharge.
